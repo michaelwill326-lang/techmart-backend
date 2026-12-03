@@ -55,7 +55,7 @@ const sendOrderUpdate = async (to, customerName, orderId, status) => {
       console.warn(`⚠️ Termii API accepted request but returned unexpected response:`, response.data);
     }
   } catch (error) {
-
+    
     console.error("❌ Termii Status:", error.response?.status);
     console.error("❌ Termii Headers:", error.response?.headers);
     console.error("❌ Termii Body:", error.response?.data);

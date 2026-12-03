@@ -23,3 +23,7 @@ yarn-debug.log*
 # Build outputs
 dist/
 build/
+*.backup
+*.before-*
+
+server.js.backup-before-monetization-fixes

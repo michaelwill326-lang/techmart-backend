@@ -730,6 +730,148 @@ walletFundingSchema.index({ userId: 1, createdAt: -1 });
 
 const WalletFunding = mongoose.model("WalletFunding", walletFundingSchema);
 
+// ===========================
+ // TECHMART PAY BANK WITHDRAWALS
+ // ===========================
+const walletWithdrawalSchema = new mongoose.Schema({
+  reference: { type: String, required: true, unique: true, trim: true },
+  idempotencyKey: { type: String, required: true, trim: true },
+  requestFingerprint: { type: String, required: true },
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+  amount: {
+    type: Number,
+    required: true,
+    min: 500,
+    validate: {
+      validator: Number.isSafeInteger,
+      message: "Withdrawal amount must be a whole number of naira"
+    }
+  },
+  currency: { type: String, enum: ["NGN"], default: "NGN" },
+  provider: { type: String, enum: ["flutterwave"], default: "flutterwave" },
+  status: {
+    type: String,
+    enum: ["pending", "processing", "successful", "failed", "reversed", "review"],
+    default: "pending",
+    required: true
+  },
+  bankCode: { type: String, required: true },
+  accountName: { type: String, required: true },
+  accountNumberLast4: { type: String, required: true },
+  transferId: { type: String, default: null },
+  providerStatus: { type: String, default: null },
+  failureReason: { type: String, default: null },
+  reservedAt: { type: Date, default: Date.now },
+  completedAt: { type: Date, default: null },
+  refundedAt: { type: Date, default: null },
+  lastVerifiedAt: { type: Date, default: null },
+  verificationAttempts: { type: Number, default: 0 }
+}, { timestamps: true });
+
+walletWithdrawalSchema.index({ userId: 1, idempotencyKey: 1 }, { unique: true });
+walletWithdrawalSchema.index({ userId: 1, createdAt: -1 });
+walletWithdrawalSchema.index({ status: 1, updatedAt: 1 });
+
+const WalletWithdrawal = mongoose.models.WalletWithdrawal ||
+  mongoose.model("WalletWithdrawal", walletWithdrawalSchema);
+
+async function settleWalletWithdrawal(withdrawalId, transfer) {
+  const providerStatus = String(transfer?.status || "").toUpperCase();
+
+  if (!["SUCCESSFUL", "FAILED", "CANCELLED"].includes(providerStatus)) {
+    return { settled: false, status: providerStatus || "UNKNOWN" };
+  }
+
+  const session = await mongoose.startSession();
+  let result = { settled: false, status: providerStatus };
+
+  try {
+    await session.withTransaction(async () => {
+      const withdrawal = await WalletWithdrawal.findById(withdrawalId).session(session);
+      if (!withdrawal) throw new Error("Withdrawal record not found");
+
+      if (["successful", "failed", "reversed"].includes(withdrawal.status)) {
+        result = { settled: true, status: withdrawal.status };
+        return;
+      }
+
+      if (String(transfer.reference || "") !== String(withdrawal.reference)) {
+        throw new Error("Flutterwave reference mismatch");
+      }
+
+      const user = await User.findById(withdrawal.userId).session(session);
+      if (!user) throw new Error("Withdrawal owner not found");
+
+      const ledger = (user.walletTransactions || []).find(
+        x => x.reference === withdrawal.reference && x.channel === "withdrawal"
+      );
+
+      withdrawal.providerStatus = providerStatus;
+      withdrawal.transferId = transfer.id
+        ? String(transfer.id)
+        : withdrawal.transferId;
+      withdrawal.lastVerifiedAt = new Date();
+
+      if (providerStatus === "SUCCESSFUL") {
+        withdrawal.status = "successful";
+        withdrawal.completedAt = new Date();
+        withdrawal.failureReason = "";
+        if (ledger) ledger.status = "completed";
+      } else {
+        // Refund only after Flutterwave explicitly confirms terminal failure.
+        user.walletBalance = Number(user.walletBalance || 0) + Number(withdrawal.amount);
+
+        if (ledger) ledger.status = "reversed";
+
+        // Correct today's usage only; do not alter a later day's usage bucket.
+        if (user.dailyUsage && user.dailyUsage.date === getLagosDate()) {
+          user.dailyUsage.withdrawn = Math.max(
+            0,
+            Number(user.dailyUsage.withdrawn || 0) - Number(withdrawal.amount)
+          );
+        }
+
+        withdrawal.status = "reversed";
+        withdrawal.refundedAt = new Date();
+        withdrawal.failureReason = String(
+          transfer.complete_message ||
+          transfer.message ||
+          `Flutterwave transfer ${providerStatus.toLowerCase()}`
+        ).slice(0, 500);
+
+        const refundReference = `${withdrawal.reference}-REFUND`;
+        const alreadyRefunded = (user.walletTransactions || []).some(
+          x => x.reference === refundReference
+        );
+
+        if (!alreadyRefunded) {
+          user.walletTransactions.push({
+            type: "credit",
+            amount: Number(withdrawal.amount),
+            description: `Refund for failed bank withdrawal ${withdrawal.reference}`,
+            reference: refundReference,
+            channel: "withdrawal_refund",
+            status: "completed",
+            meta: {
+              provider: "flutterwave",
+              originalReference: withdrawal.reference
+            }
+          });
+        }
+      }
+
+      await user.save({ session });
+      await withdrawal.save({ session });
+
+      result = { settled: true, status: withdrawal.status };
+    });
+
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
+
 // 🧠 Behavioral Intelligence Schema
 const BehaviorEvent = mongoose.model("BehaviorEvent", new mongoose.Schema({
   userId: { type: String, default: null },
@@ -1448,7 +1590,7 @@ app.post("/api/auth/forgot-password", async (req, res) => {
 
     // Always send a success JSON response back to the browser frontend
     return res.json({ success: true, message: "If that email exists in our system, a recovery token has been generated." });
-
+    
   } catch (err) {
     console.error("❌ CRITICAL FORGOT PASSWORD ERROR:", err);
     return res.status(500).json({ error: "Forgot password routine failed" });
@@ -2309,7 +2451,7 @@ Respond ONLY with valid JSON, no markdown.`;
 app.post("/api/pay/virtual-account", auth, async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
-
+    
     // Check if user already has a virtual account
     if (user.virtualAccountNumber) {
       return res.json({ success: true, account: { accountNumber: user.virtualAccountNumber, bankName: user.virtualAccountBank, accountName: user.name } });
@@ -3813,31 +3955,373 @@ app.post("/api/pay/verify-bvn", auth, async (req, res) => {
 });
 
 app.post("/api/pay/withdraw", auth, pinLimiter, async (req, res) => {
+  const {
+    amount, bankCode, accountNumber, accountName, pin, idempotencyKey
+  } = req.body || {};
+
+  const value = Number(amount);
+  const bank = String(bankCode || "").trim();
+  const account = String(accountNumber || "").replace(/\s/g, "");
+  let name = String(accountName || "").trim();
+
+  if (
+    !Number.isSafeInteger(value) || value < 500 ||
+    !bank || !/^\d{10}$/.test(account) || !name ||
+    typeof idempotencyKey !== "string" ||
+    !/^[A-Za-z0-9_-]{16,100}$/.test(idempotencyKey)
+  ) {
+    return res.status(400).json({
+      error: "Enter a valid amount, verified bank account, account name, and request key."
+    });
+  }
+
+  if (!process.env.FLUTTERWAVE_SECRET_KEY) {
+    return res.status(503).json({
+      error: "Bank withdrawals are temporarily unavailable."
+    });
+  }
+
+  // Verify the destination account on the server before reserving wallet funds.
   try {
-    const { amount, bankCode, accountNumber, accountName, pin } = req.body;
-    if (!amount || !bankCode || !accountNumber || !accountName) return res.status(400).json({ error: "All fields are required" });
-    if (Number(amount) < 500) return res.status(400).json({ error: "Minimum withdrawal is N500" });
-
-    const user = await User.findById(req.user.id);
-    const pinCheck = await verifyWalletPin(user, pin);
-    if (!pinCheck.ok) return res.status(400).json({ error: pinCheck.error });
-
-    if ((user.walletBalance || 0) < Number(amount)) return res.status(400).json({ error: "Insufficient wallet balance" });
-
-    const reference = "WTH-FLW-" + Date.now();
-    const flwRes = await axios.post(
-      "https://api.flutterwave.com/v3/transfers",
-      { account_bank: bankCode, account_number: accountNumber, amount: Number(amount), currency: "NGN", reference, narration: `TechMart Pay — ${user.name}`, debit_currency: "NGN" },
-      { headers: { Authorization: `Bearer ${process.env.FLUTTERWAVE_SECRET_KEY}` } }
+    const accountCheck = await axios.post(
+      "https://api.flutterwave.com/v3/accounts/resolve",
+      { account_number: account, account_bank: bank },
+      {
+        headers: {
+          Authorization: `Bearer ${process.env.FLUTTERWAVE_SECRET_KEY}`
+        },
+        timeout: 15000
+      }
     );
-    if (flwRes.data.status !== "success") return res.status(400).json({ error: flwRes.data.message || "Transfer failed" });
-    user.walletBalance = (user.walletBalance || 0) - Number(amount);
-    user.walletTransactions.push({ type:"debit", amount:Number(amount), description:`Bank transfer to ${accountName} (${accountNumber})`, reference, channel:"withdrawal", status:"completed", meta:{ provider:"flutterwave", bankCode, accountNumber, accountName } });
-    await user.save();
-    res.json({ success:true, reference, message:`₦${Number(amount).toLocaleString()} is on its way to ${accountName}. Arrives in 1–2 minutes.` });
+
+    const resolvedName = String(
+      accountCheck.data?.data?.account_name || ""
+    ).trim();
+
+    const normalizeName = value => value
+      .normalize("NFKD")
+      .replace(/[\\u0300-\\u036f]/g, "")
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "");
+
+    if (!resolvedName ||
+        normalizeName(resolvedName) !== normalizeName(name)) {
+      return res.status(400).json({
+        error: "The account name does not match the verified bank account."
+      });
+    }
+
+    name = resolvedName;
+  } catch (verificationError) {
+    console.error(
+      "Withdrawal account verification failed:",
+      verificationError.response?.data || verificationError.message
+    );
+    return res.status(422).json({
+      error: "The destination account could not be verified. No money was deducted."
+    });
+  }
+
+  const fingerprint = crypto.createHash("sha256").update(JSON.stringify({
+    amount: value,
+    bankCode: bank,
+    accountNumber: account,
+    accountName: name.toLowerCase()
+  })).digest("hex");
+
+  let withdrawal;
+  let session;
+
+  try {
+    // A repeated request key must never initiate another transfer.
+    const previous = await WalletWithdrawal.findOne({
+      userId: req.user.id,
+      idempotencyKey
+    });
+
+    if (previous) {
+      if (previous.requestFingerprint !== fingerprint) {
+        return res.status(409).json({
+          error: "This request key was already used for different withdrawal details."
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        reference: previous.reference,
+        status: previous.status,
+        message: "This withdrawal request is already recorded. Do not submit it again."
+      });
+    }
+
+    session = await mongoose.startSession();
+
+    await session.withTransaction(async () => {
+      const user = await User.findById(req.user.id).session(session);
+
+      if (!user) {
+        const error = new Error("User account not found");
+        error.statusCode = 404;
+        throw error;
+      }
+
+      const pinCheck = await verifyWalletPin(user, pin);
+
+      if (!pinCheck.ok) {
+        const error = new Error(pinCheck.error);
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const unresolved = await WalletWithdrawal.findOne({
+        userId: user._id,
+        status: { $in: ["pending", "processing", "review"] }
+      }).session(session);
+
+      if (unresolved) {
+        const error = new Error(
+          "You already have a withdrawal awaiting confirmation. Please wait for its final status."
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
+      const limit = checkLimit(user, "withdrawal", value);
+
+      if (!limit.ok) {
+        const error = new Error(limit.error);
+        error.statusCode = 400;
+        throw error;
+      }
+
+      if (Number(user.walletBalance || 0) < value) {
+        const error = new Error("Insufficient wallet balance");
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const reference = "WTH-FLW-" + Date.now() + "-" +
+        crypto.randomBytes(5).toString("hex");
+
+      // Reserve the wallet amount and create the withdrawal atomically.
+      user.walletBalance = Number(user.walletBalance || 0) - value;
+      recordUsage(user, "withdrawal", value);
+
+      user.walletTransactions.push({
+        type: "debit",
+        amount: value,
+        description: `Bank withdrawal to ${name} (****${account.slice(-4)})`,
+        reference,
+        channel: "withdrawal",
+        status: "pending",
+        meta: {
+          provider: "flutterwave",
+          bankCode: bank,
+          accountNumberLast4: account.slice(-4),
+          accountName: name
+        }
+      });
+
+      const created = await WalletWithdrawal.create([{
+        reference,
+        idempotencyKey,
+        requestFingerprint: fingerprint,
+        userId: user._id,
+        amount: value,
+        bankCode: bank,
+        accountName: name,
+        accountNumberLast4: account.slice(-4),
+        status: "processing"
+      }], { session });
+
+      withdrawal = created[0];
+      await user.save({ session });
+    });
+
+    await session.endSession();
+    session = null;
+
+    let providerResponse;
+
+    try {
+      providerResponse = await axios.post(
+        "https://api.flutterwave.com/v3/transfers",
+        {
+          account_bank: bank,
+          account_number: account,
+          amount: value,
+          currency: "NGN",
+          reference: withdrawal.reference,
+          narration: `TechMart Pay withdrawal ${withdrawal.reference}`,
+          debit_currency: "NGN"
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${process.env.FLUTTERWAVE_SECRET_KEY}`,
+            "Content-Type": "application/json"
+          },
+          timeout: 20000
+        }
+      );
+    } catch (providerError) {
+      // A timeout is ambiguous. Keep funds reserved; never auto-refund here.
+      await WalletWithdrawal.updateOne(
+        { _id: withdrawal._id },
+        {
+          $set: {
+            status: "review",
+            failureReason: "Provider response was not confirmed; awaiting transfer lookup.",
+            lastVerifiedAt: new Date()
+          }
+        }
+      );
+
+      console.error(
+        "Flutterwave withdrawal response ambiguous:",
+        providerError.response?.data || providerError.message
+      );
+
+      return res.status(202).json({
+        success: true,
+        reference: withdrawal.reference,
+        status: "review",
+        message: "Your request is awaiting bank confirmation. Your funds remain reserved. Please do not submit again."
+      });
+    }
+
+    const transfer = providerResponse.data?.data || {};
+
+    if (transfer.reference && String(transfer.reference) !== withdrawal.reference) {
+      await WalletWithdrawal.updateOne(
+        { _id: withdrawal._id },
+        {
+          $set: {
+            status: "review",
+            transferId: transfer.id ? String(transfer.id) : null,
+            providerStatus: String(transfer.status || "UNKNOWN"),
+            failureReason: "Provider returned a mismatched transfer reference."
+          }
+        }
+      );
+
+      return res.status(202).json({
+        success: true,
+        reference: withdrawal.reference,
+        status: "review",
+        message: "Your request requires verification. Your funds remain reserved; do not submit again."
+      });
+    }
+
+    await WalletWithdrawal.updateOne(
+      { _id: withdrawal._id },
+      {
+        $set: {
+          transferId: transfer.id ? String(transfer.id) : null,
+          providerStatus: String(transfer.status || "UNKNOWN"),
+          lastVerifiedAt: new Date()
+        }
+      }
+    );
+
+    const providerStatus = String(transfer.status || "").toUpperCase();
+
+    if (["SUCCESSFUL", "FAILED", "CANCELLED"].includes(providerStatus)) {
+      const settled = await settleWalletWithdrawal(withdrawal._id, transfer);
+
+      return res.status(200).json({
+        success: settled.status === "successful",
+        reference: withdrawal.reference,
+        status: settled.status,
+        message: settled.status === "successful"
+          ? `₦${value.toLocaleString()} was successfully sent to ${name}.`
+          : "Flutterwave confirmed the transfer failed. The reserved amount has been returned to your wallet."
+      });
+    }
+
+    await WalletWithdrawal.updateOne(
+      { _id: withdrawal._id },
+      { $set: { status: "processing", failureReason: "" } }
+    );
+
+    return res.status(202).json({
+      success: true,
+      reference: withdrawal.reference,
+      status: "processing",
+      message: "Your withdrawal is processing. Funds remain reserved until Flutterwave confirms the final outcome. Do not submit again."
+    });
+
   } catch (err) {
+    if (session) await session.endSession();
+
+    if (err.code === 11000) {
+      const existing = await WalletWithdrawal.findOne({
+        userId: req.user.id,
+        idempotencyKey
+      });
+
+      if (existing && existing.requestFingerprint === fingerprint) {
+        return res.status(200).json({
+          success: true,
+          reference: existing.reference,
+          status: existing.status,
+          message: "This withdrawal is already recorded. Do not submit it again."
+        });
+      }
+
+      return res.status(409).json({
+        error: "This request key has already been used."
+      });
+    }
+
     console.error("Withdrawal error:", err.response?.data || err.message);
-    res.status(500).json({ error: err.response?.data?.message || "Withdrawal failed. Please try again." });
+
+    return res.status(err.statusCode || 500).json({
+      error: err.statusCode
+        ? err.message
+        : "Withdrawal could not be started. Please try again."
+    });
+  }
+});
+
+// Get the customer's unresolved withdrawal after a page refresh.
+app.get("/api/pay/withdrawals/pending", auth, async (req, res) => {
+  try {
+    const withdrawal = await WalletWithdrawal.findOne({
+      userId: req.user.id,
+      status: { $in: ["pending", "processing", "review"] }
+    }).sort({ createdAt: -1 }).select(
+      "reference amount accountName accountNumberLast4 status providerStatus createdAt"
+    );
+
+    return res.json({ success: true, withdrawal: withdrawal || null });
+  } catch (err) {
+    console.error("Pending withdrawal lookup error:", err.message);
+    return res.status(500).json({
+      error: "Could not retrieve pending withdrawal."
+    });
+  }
+});
+
+// Get one of the customer's own withdrawal records.
+app.get("/api/pay/withdrawals/:reference", auth, async (req, res) => {
+  try {
+    const withdrawal = await WalletWithdrawal.findOne({
+      reference: req.params.reference,
+      userId: req.user.id
+    }).select(
+      "reference amount accountName accountNumberLast4 status providerStatus failureReason createdAt completedAt refundedAt"
+    );
+
+    if (!withdrawal) {
+      return res.status(404).json({ error: "Withdrawal not found" });
+    }
+
+    return res.json({ success: true, withdrawal });
+  } catch (err) {
+    console.error("Withdrawal status lookup error:", err.message);
+    return res.status(500).json({
+      error: "Could not retrieve withdrawal status."
+    });
   }
 });
 
@@ -4378,10 +4862,10 @@ app.post("/api/pay/betting", auth, pinLimiter, async (req, res) => {
 app.get("/api/pay/dashboard", auth, async (req, res) => {
   try {
     const user = await User.findById(req.user.id).select("name email walletBalance walletTransactions virtualAccountNumber virtualAccountBank walletPinSet bvnVerified ninVerified");
-
+    
     // Recent transactions (last 10)
     const recent = [...(user.walletTransactions || [])].reverse().slice(0, 10);
-
+    
     // Stats
     const totalIn = (user.walletTransactions || []).filter(t => t.type === "credit").reduce((sum, t) => sum + t.amount, 0);
     const totalOut = (user.walletTransactions || []).filter(t => t.type === "debit").reduce((sum, t) => sum + t.amount, 0);
@@ -7515,7 +7999,7 @@ if (paymentData.status !== "success") {
     console.log("Order Status Before Update:", order?.status);
     console.log("Order Email:", order?.email);
     console.log("==================================");
-
+    
     // 4. SEND CONFIRMATION EMAIL
     try {
       await sendOrderConfirmation(order);
@@ -8800,7 +9284,7 @@ Current message: ${message}`
         const chatRes = await groq.chat.completions.create({
           model: "openai/gpt-oss-20b",
           messages: [
-            { role: "system", content: `You are TechMart AI for ${user.name}. Wallet: N${(user.walletBalance||0).toLocaleString()}. Role: ${user.role}. Products: ${catalog}. TechMart was founded by Jamiu Sanni with a vision to build Africa's leading e-commerce platform, connecting buyers and sellers globally.
+            { role: "system", content: `You are TechMart AI for ${user.name}. Wallet: N${(user.walletBalance||0).toLocaleString()}. Role: ${user.role}. Products: ${catalog}. TechMart was founded by Jamiu Sanni with a vision to build Africa's leading e-commerce platform, connecting buyers and sellers globally. 
 TECHMART FAQ KNOWLEDGE:
 - Return Policy: Buyers have 7 days after delivery to request a return. Items must be in original condition.
 - Escrow: Payment is held securely by TechMart when an order is placed. Funds are only released to the seller after the buyer confirms delivery. This protects both parties.
@@ -9146,7 +9630,7 @@ TechMart was founded by Jamiu Sanni with a vision to build Africa's leading e-co
 You are an autonomous AI agent that can plan and execute multi-step tasks across TechMart.
 Use tools to gather information before responding. Chain multiple tools when needed.
 For sensitive actions (transfers, purchases), always confirm with the user first.
-Be concise, helpful, and proactive.
+Be concise, helpful, and proactive. 
 TECHMART FAQ KNOWLEDGE:
 - Return Policy: Buyers have 7 days after delivery to request a return. Items must be in original condition.
 - Escrow: Payment is held securely by TechMart when an order is placed. Funds are only released to the seller after the buyer confirms delivery. This protects both parties.
@@ -9253,7 +9737,7 @@ app.post("/api/ai/agent/stream", auth, async (req, res) => {
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
 
-    const systemPrompt = `You are TechMart AI Agent for ${user.name}. Wallet: ₦${(user.walletBalance || 0).toLocaleString()}. TechMart was founded by Jamiu Sanni with a vision to build Africa's leading e-commerce platform, connecting buyers and sellers globally.
+    const systemPrompt = `You are TechMart AI Agent for ${user.name}. Wallet: ₦${(user.walletBalance || 0).toLocaleString()}. TechMart was founded by Jamiu Sanni with a vision to build Africa's leading e-commerce platform, connecting buyers and sellers globally. 
 TECHMART FAQ KNOWLEDGE:
 - Return Policy: Buyers have 7 days after delivery to request a return. Items must be in original condition.
 - Escrow: Payment is held securely by TechMart when an order is placed. Funds are only released to the seller after the buyer confirms delivery. This protects both parties.
@@ -10633,6 +11117,143 @@ cron.schedule("0 8 * * *", async () => {
       responseTimeMs: Date.now() - monitorStartedAt,
       error: e.message
     });
+  }
+});
+
+// ── Flutterwave withdrawal reconciliation (every 5 minutes)
+cron.schedule("*/5 * * * *", async () => {
+  const startedAt = Date.now();
+
+  try {
+    const items = await WalletWithdrawal.find({
+      status: { $in: ["pending", "processing", "review"] }
+    }).sort({ updatedAt: 1 }).limit(50);
+
+    for (const item of items) {
+      try {
+        if (!process.env.FLUTTERWAVE_SECRET_KEY) {
+          throw new Error("Flutterwave secret key is not configured");
+        }
+
+        const headers = {
+          Authorization: `Bearer ${process.env.FLUTTERWAVE_SECRET_KEY}`
+        };
+
+        let transfer = null;
+
+        if (item.transferId) {
+          const response = await axios.get(
+            `https://api.flutterwave.com/v3/transfers/${encodeURIComponent(item.transferId)}`,
+            { headers, timeout: 15000 }
+          );
+          transfer = response.data?.data || null;
+        } else {
+          // Flutterwave v3 defaults the transfer list to successful.
+          // Search both documented terminal statuses so failed transfers
+          // can also be found and safely refunded after an ambiguous timeout.
+          const responses = await Promise.all(
+            ["successful", "failed", "cancelled"].map(status =>
+              axios.get(
+                "https://api.flutterwave.com/v3/transfers",
+                {
+                  headers,
+                  params: {
+                    reference: item.reference,
+                    page: 1,
+                    status
+                  },
+                  timeout: 15000
+                }
+              )
+            )
+          );
+
+          const rows = responses.flatMap(response =>
+            Array.isArray(response.data?.data) ? response.data.data : []
+          );
+
+          transfer = rows.find(
+            row => String(row.reference || "") === item.reference
+          ) || null;
+        }
+
+        if (!transfer) {
+          // A missing lookup result is NOT proof of failure.
+          await WalletWithdrawal.updateOne(
+            { _id: item._id },
+            {
+              $set: {
+                status: "review",
+                failureReason: "Transfer not visible in provider lookup; funds remain reserved.",
+                lastVerifiedAt: new Date()
+              },
+              $inc: { verificationAttempts: 1 }
+            }
+          );
+          continue;
+        }
+
+        if (String(transfer.reference || "") !== item.reference) {
+          throw new Error("Flutterwave lookup returned a mismatched reference");
+        }
+
+        await WalletWithdrawal.updateOne(
+          { _id: item._id },
+          {
+            $set: {
+              transferId: transfer.id ? String(transfer.id) : item.transferId,
+              providerStatus: String(transfer.status || "UNKNOWN"),
+              lastVerifiedAt: new Date()
+            },
+            $inc: { verificationAttempts: 1 }
+          }
+        );
+
+        await settleWalletWithdrawal(item._id, transfer);
+
+      } catch (error) {
+        console.error(
+          `Withdrawal reconciliation ${item.reference}:`,
+          error.response?.data || error.message
+        );
+
+        await WalletWithdrawal.updateOne(
+          { _id: item._id },
+          {
+            $set: {
+              status: "review",
+              failureReason: "Provider status could not be verified; funds remain reserved.",
+              lastVerifiedAt: new Date()
+            },
+            $inc: { verificationAttempts: 1 }
+          }
+        );
+      }
+    }
+
+    await recordSystemStatus(
+      "flutterwave-withdrawal-reconciliation",
+      "healthy",
+      {
+        responseTimeMs: Date.now() - startedAt,
+        metadata: { checked: items.length }
+      }
+    );
+
+  } catch (error) {
+    console.error(
+      "Flutterwave withdrawal reconciliation cron error:",
+      error.message
+    );
+
+    await recordSystemStatus(
+      "flutterwave-withdrawal-reconciliation",
+      "down",
+      {
+        responseTimeMs: Date.now() - startedAt,
+        error: error.message
+      }
+    );
   }
 });
 
